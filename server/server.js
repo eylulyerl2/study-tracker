@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { config } from './config.js';
 import { app } from './app.js';
 import { Course } from './models/Course.js';
+import { Task } from './models/Task.js';
 
 const MAX_ATTEMPTS = 10;
 const RETRY_DELAY_MS = 3000;
@@ -32,8 +33,8 @@ async function start() {
   // The host part of the URI only, so a password in the URI is never printed.
   console.log(`Connected to MongoDB at ${mongoose.connection.host}:${mongoose.connection.port}/${mongoose.connection.name}`);
 
-  // Build the unique indexes before the first request, so a duplicate is always refused by the database.
-  await Course.init();
+  // Build the indexes before the first request, so a duplicate is always refused by the database.
+  await Promise.all([Course.init(), Task.init()]);
 
   // Only listen once the database is there. 0.0.0.0 makes the API reachable from other containers.
   const server = app.listen(config.port, '0.0.0.0', () => {

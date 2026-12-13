@@ -1,5 +1,6 @@
 import express from 'express';
 import { Course } from '../models/Course.js';
+import { Task } from '../models/Task.js';
 import { HttpError } from '../middleware/HttpError.js';
 import { validateId } from '../middleware/validateId.js';
 import { pick } from '../utils/pick.js';
@@ -46,9 +47,14 @@ coursesRouter.patch('/:id', async (req, res) => {
   res.json(course);
 });
 
-// DELETE /api/courses/:id
+// DELETE /api/courses/:id: 409 while tasks still point to the course,
+// so the database never contains a task whose course is missing.
 coursesRouter.delete('/:id', async (req, res) => {
   const course = await findCourse(req.params.id);
+  const taskCount = await Task.countDocuments({ course: course._id });
+  if (taskCount > 0) {
+    throw new HttpError(409, `Course ${course.code} still has ${taskCount} task(s). Delete its tasks first.`);
+  }
   await course.deleteOne();
   res.status(204).end();
 });
