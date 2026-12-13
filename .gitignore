@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# Real environment files (only the .env.example files are committed)
+.env
+
+# Build output
+dist/
+
+# Logs
+*.log
+npm-debug.log*
