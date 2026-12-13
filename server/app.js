@@ -2,6 +2,7 @@ import express from 'express';
 import mongoose from 'mongoose';
 import { notFound } from './middleware/notFound.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { coursesRouter } from './routes/courses.js';
 
 // Builds and configures the Express application, but does not start it (that is server.js).
 export const app = express();
@@ -15,7 +16,8 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', database: connected ? 'connected' : 'disconnected' });
 });
 
-// The routers for /api/courses and /api/tasks are mounted here.
+// One router per resource; the paths inside each router are relative to these prefixes.
+app.use('/api/courses', coursesRouter);
 
 // Must stay last: first the not-found middleware, then the error handler (four parameters).
 app.use(notFound);
