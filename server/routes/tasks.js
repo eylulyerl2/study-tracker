@@ -1,5 +1,6 @@
 import express from 'express';
-import { Task } from '../models/Task.js';
+import mongoose from 'mongoose';
+import { STATUSES, Task } from '../models/Task.js';
 import { Course } from '../models/Course.js';
 import { HttpError } from '../middleware/HttpError.js';
 import { validateId } from '../middleware/validateId.js';
@@ -25,10 +26,87 @@ async function findTask(id) {
   return task;
 }
 
-// GET /api/tasks: all tasks, newest first (filters and pagination come in the next step).
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 50;
+
+// Reads one query parameter as a single string. An empty value counts as "not given";
+// a repeated parameter (?status=todo&status=done) is an array and therefore invalid.
+function readParam(query, name, errors) {
+  const value = query[name];
+  if (value === undefined || value === '') {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    errors.push({ field: name, message: `${name} must be given once` });
+    return undefined;
+  }
+  return value.trim();
+}
+
+// A whole number, written only with digits, at least min and (if given) at most max.
+function readInteger(query, name, { min, max = Number.MAX_SAFE_INTEGER, fallback }, errors) {
+  const raw = readParam(query, name, errors);
+  if (raw === undefined) {
+    return fallback;
+  }
+  const number = Number(raw);
+  if (!/^\d+$/.test(raw) || number < min || number > max) {
+    const range = max === Number.MAX_SAFE_INTEGER ? `of at least ${min}` : `between ${min} and ${max}`;
+    errors.push({ field: name, message: `${name} must be a whole number ${range}` });
+    return fallback;
+  }
+  return number;
+}
+
+// Turns ?status=&course=&page=&limit= into a MongoDB filter and pagination values.
+// Every problem is collected, so one 400 lists all invalid parameters at once.
+function parseListQuery(query) {
+  const errors = [];
+  const filter = {};
+
+  const status = readParam(query, 'status', errors);
+  if (status !== undefined) {
+    if (STATUSES.includes(status)) {
+      filter.status = status;
+    } else {
+      errors.push({ field: 'status', message: `status must be one of: ${STATUSES.join(', ')}` });
+    }
+  }
+
+  const course = readParam(query, 'course', errors);
+  if (course !== undefined) {
+    if (mongoose.isObjectIdOrHexString(course)) {
+      filter.course = course;
+    } else {
+      errors.push({ field: 'course', message: `"${course}" is not a valid id` });
+    }
+  }
+
+  const page = readInteger(query, 'page', { min: 1, fallback: 1 }, errors);
+  const limit = readInteger(query, 'limit', { min: 1, max: MAX_LIMIT, fallback: DEFAULT_LIMIT }, errors);
+
+  if (errors.length > 0) {
+    throw new HttpError(400, 'Invalid query parameters', errors);
+  }
+  return { filter, page, limit };
+}
+
+// GET /api/tasks?status=todo&course=<id>&page=1&limit=10
+// Answers { items, page, limit, total }, newest first, with each task's course as { id, name, code }.
 tasksRouter.get('/', async (req, res) => {
-  const tasks = await Task.find().sort({ createdAt: -1, _id: -1 }).populate('course', COURSE_SUMMARY);
-  res.json(tasks);
+  const { filter, page, limit } = parseListQuery(req.query);
+
+  const [items, total] = await Promise.all([
+    Task.find(filter)
+      // _id breaks ties between tasks created in the same millisecond, so pages never overlap.
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .populate('course', COURSE_SUMMARY),
+    Task.countDocuments(filter),
+  ]);
+
+  res.json({ items, page, limit, total });
 });
 
 // GET /api/tasks/:id
