@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { createTask, deleteTask, listTasks, updateTask } from '../api/tasks.js';
-import { listCourses } from '../api/courses.js';
+import { createCourse, listCourses } from '../api/courses.js';
 import { STATUSES } from '../statuses.js';
 import TaskFilters from '../components/TaskFilters.jsx';
 import TaskItem from '../components/TaskItem.jsx';
 import TaskForm from '../components/TaskForm.jsx';
 import Pagination from '../components/Pagination.jsx';
 import ErrorMessage from '../components/ErrorMessage.jsx';
+import CoursePanel from '../components/CoursePanel.jsx';
 
 const LIMIT = 10;
 
@@ -29,6 +30,7 @@ function TasksPage() {
   const [list, setList] = useState({ key: null, data: null, error: null });
   const [courses, setCourses] = useState({ items: [], error: null });
   const [refreshKey, setRefreshKey] = useState(0);
+  const [coursesKey, setCoursesKey] = useState(0);
   const [busyId, setBusyId] = useState(null);
   const [actionError, setActionError] = useState(null);
 
@@ -59,7 +61,7 @@ function TasksPage() {
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [coursesKey]);
 
   // Writes the filters into the URL; empty values are left out.
   function setFilters(next) {
@@ -83,6 +85,12 @@ function TasksPage() {
       setFilters({ status, course, page: 1 });
     }
     refresh();
+  }
+
+  async function handleCreateCourse(course) {
+    await createCourse(course);
+    // Reload the courses, so the new one appears in the list, the filter and the task form.
+    setCoursesKey((key) => key + 1);
   }
 
   async function runAction(task, action) {
@@ -160,8 +168,9 @@ function TasksPage() {
         )}
       </section>
 
-      <aside>
+      <aside className="sidebar">
         <TaskForm courses={courses.items} onCreate={handleCreate} />
+        <CoursePanel courses={courses.items} onCreate={handleCreateCourse} />
       </aside>
     </div>
   );
