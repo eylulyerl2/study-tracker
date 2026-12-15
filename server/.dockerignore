@@ -1,0 +1,13 @@
+# Installed inside the image with npm ci; the local folder must never be copied over it.
+node_modules
+npm-debug.log*
+
+# Real environment files are never part of an image (secrets come from Compose).
+.env
+.env.*
+
+# Not needed to run the API.
+Dockerfile
+.dockerignore
+.git
+*.md
