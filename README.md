@@ -214,3 +214,337 @@ The two `.env.example` files (root for Compose, `server/` for development) list 
 | `GET /api/health` | `{ status, database }`, used by the Compose health check | 200 | |
 
 The task list answers `{ "items": [...], "page": 1, "limit": 10, "total": 12 }`, newest first, and the `course` of every task is the object `{ id, name, code }`. Every error has exactly the shape `{ "error": { "status", "message", "details": [ { "field", "message" } ] } }`.
+## Testing Evidence
+
+All commands were run in PowerShell in the project root against the running Compose stack (`docker compose up -d --build`), so every API request went **through nginx** on `http://localhost:8088`. The ids and the variables were read once:
+
+```powershell
+$base = "http://localhost:8088"; $api = "$base/api"
+$courses = curl.exe -s "$api/courses" | ConvertFrom-Json
+$web = ($courses | Where-Object code -eq "WEB101").id     # 6b2251c174c21e4ee41792b8
+$db  = ($courses | Where-Object code -eq "DB201").id      # 6b2251c174c21e4ee41792b9
+```
+
+To keep the output short, the `Date`, `Content-Length`, `Connection` and `ETag` headers are left out of the responses below; everything else is copied from the terminal.
+
+### 1. `docker compose ps`: only nginx publishes a port
+
+```
+PS> docker compose ps
+NAME                    IMAGE                 COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+study-tracker-api-1     study-tracker-api     "docker-entrypoint.s…"   api       5 minutes ago   Up 5 minutes (healthy)   3000/tcp
+study-tracker-mongo-1   mongo:8               "docker-entrypoint.s…"   mongo     5 minutes ago   Up 5 minutes (healthy)   27017/tcp
+study-tracker-nginx-1   study-tracker-nginx   "/docker-entrypoint.…"   nginx     5 minutes ago   Up 5 minutes             0.0.0.0:8088->80/tcp, [::]:8088->80/tcp
+```
+
+Only `nginx` has a mapping to the host (`0.0.0.0:8088->80/tcp`). For `api` and `mongo` the column only shows the port the container listens on inside the Compose network (`3000/tcp`, `27017/tcp`); nothing on the host is connected to it.
+
+The first start shows the order that `depends_on` with `condition: service_healthy` enforces (MongoDB healthy → API started and healthy → nginx started):
+
+```
+PS> docker compose up -d --build
+ ✔ Image study-tracker-nginx       Built
+ ✔ Image study-tracker-api         Built
+ ✔ Network study-tracker_default   Created
+ ✔ Volume study-tracker_mongo-data Created
+ ✔ Container study-tracker-mongo-1 Healthy     5.9s
+ ✔ Container study-tracker-api-1   Healthy    11.5s
+ ✔ Container study-tracker-nginx-1 Started    11.6s
+```
+
+Seeding inside the container (the API reaches the database by its service name, and the log never prints the password), first on the empty database and then a second time:
+
+```
+PS> docker compose exec api node seed.js
+Connected to MongoDB at mongo:27017/study-tracker
+Courses: 3 inserted, 0 already there (3 in the database).
+Tasks:   12 inserted, 0 already there (12 in the database).
+
+PS> docker compose exec api node seed.js
+Connected to MongoDB at mongo:27017/study-tracker
+Courses: 0 inserted, 3 already there (3 in the database).
+Tasks:   0 inserted, 12 already there (12 in the database).
+```
+
+### 2. Every error row of Section 3
+
+Each response has the status line and the same JSON shape `{ "error": { "status", "message", "details" } }`.
+
+**Malformed JSON in the body**
+
+```
+PS> '{"title": }' | curl.exe -s -i -X POST "$api/tasks" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 400 Bad Request
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":400,"message":"Invalid JSON","details":[]}}
+```
+
+**Malformed id**
+
+```
+PS> curl.exe -s -i "$api/tasks/abc"
+HTTP/1.1 400 Bad Request
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":400,"message":"Invalid id","details":[{"field":"id","message":"\"abc\" is not a valid id"}]}}
+```
+
+**Unknown id** (well-formed, but no such document)
+
+```
+PS> curl.exe -s -i "$api/tasks/0123456789abcdef01234567"
+HTTP/1.1 404 Not Found
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":404,"message":"Task 0123456789abcdef01234567 not found","details":[]}}
+```
+
+**Validation failure** (both failed fields are listed)
+
+```
+PS> '{"name":"W"}' | curl.exe -s -i -X POST "$api/courses" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 400 Bad Request
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":400,"message":"Validation failed","details":[{"field":"code","message":"code is required"},{"field":"name","message":"name must be at least 2 characters long"}]}}
+```
+
+The validators also run on update:
+
+```
+PS> '{"status":"later"}' | curl.exe -s -i -X PATCH "$api/tasks/$task" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 400 Bad Request
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":400,"message":"Validation failed","details":[{"field":"status","message":"status must be one of: todo, doing, done"}]}}
+```
+
+**Duplicate course code** (`web101` is stored as `WEB101`, so it collides on the unique index; error code 11000)
+
+```
+PS> '{"name":"Web Again","code":"web101"}' | curl.exe -s -i -X POST "$api/courses" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 409 Conflict
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":409,"message":"Duplicate value","details":[{"field":"code","message":"code \"WEB101\" already exists"}]}}
+```
+
+**Deleting a course that still has tasks**
+
+```
+PS> curl.exe -s -i -X DELETE "$api/courses/$web"
+HTTP/1.1 409 Conflict
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":409,"message":"Course WEB101 still has 6 task(s). Delete its tasks first.","details":[]}}
+```
+
+**Creating a task for a course that does not exist**
+
+```
+PS> '{"title":"Orphan","course":"0123456789abcdef01234567"}' | curl.exe -s -i -X POST "$api/tasks" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 404 Not Found
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":404,"message":"Course 0123456789abcdef01234567 not found","details":[{"field":"course","message":"No course with this id exists"}]}}
+```
+
+**Unknown URL** (JSON from the not-found middleware, not Express's HTML page)
+
+```
+PS> curl.exe -s -i "$api/nothing"
+HTTP/1.1 404 Not Found
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":404,"message":"Cannot GET /api/nothing","details":[]}}
+```
+
+**Invalid query parameters** (every invalid parameter is listed in one answer)
+
+```
+PS> curl.exe -s -i "$api/tasks?status=later&limit=99"
+HTTP/1.1 400 Bad Request
+Server: nginx
+Content-Type: application/json; charset=utf-8
+
+{"error":{"status":400,"message":"Invalid query parameters","details":[{"field":"status","message":"status must be one of: todo, doing, done"},{"field":"limit","message":"limit must be a whole number between 1 and 50"}]}}
+```
+
+A 500 cannot be triggered from outside on purpose. Its mapping was tested during development with a temporary route that threw a plain `Error('secret library message at /app/x.js')`: the client received only `{"error":{"status":500,"message":"Internal server error","details":[]}}`, while the server log showed the full error with its stack.
+
+### 3. Task listing
+
+**Status filter**
+
+```
+PS> curl.exe -s "$api/tasks?status=doing"
+{"items":[{"id":"6b2251c174c21e4ee41792c2","course":{"id":"6b2251c174c21e4ee41792b9","code":"DB201","name":"Database Management"},"title":"Write the indexing report","createdAt":"2026-12-16T08:54:25.042Z","dueDate":"2026-12-17T00:00:00.000Z","status":"doing","updatedAt":"2026-12-16T08:54:25.042Z"},{"id":"6b2251c174c21e4ee41792bd","course":{"id":"6b2251c174c21e4ee41792b8","code":"WEB101","name":"Web Programming"},"title":"Write the error handler","createdAt":"2026-12-16T08:54:25.035Z","dueDate":"2026-12-15T00:00:00.000Z","status":"doing","updatedAt":"2026-12-16T08:54:25.035Z"}],"page":1,"limit":10,"total":2}
+```
+
+**Course filter** (DB201)
+
+```
+PS> curl.exe -s "$api/tasks?course=$db"
+{"items":[{"id":"6b2251c174c21e4ee41792c3","course":{"id":"6b2251c174c21e4ee41792b9","code":"DB201","name":"Database Management"},"title":"Revise transactions for the final","createdAt":"2026-12-16T08:54:25.043Z","dueDate":"2027-01-10T00:00:00.000Z","status":"todo","updatedAt":"2026-12-16T08:54:25.043Z"},{"id":"6b2251c174c21e4ee41792c2","course":{"id":"6b2251c174c21e4ee41792b9","code":"DB201","name":"Database Management"},"title":"Write the indexing report","createdAt":"2026-12-16T08:54:25.042Z","dueDate":"2026-12-17T00:00:00.000Z","status":"doing","updatedAt":"2026-12-16T08:54:25.042Z"},{"id":"6b2251c174c21e4ee41792c1","course":{"id":"6b2251c174c21e4ee41792b9","code":"DB201","name":"Database Management"},"title":"Normalise the term project schema","createdAt":"2026-12-16T08:54:25.041Z","dueDate":"2026-12-05T00:00:00.000Z","status":"done","updatedAt":"2026-12-16T08:54:25.041Z"}],"page":1,"limit":10,"total":3}
+```
+
+**Page two with `limit=2`** (tasks 3 and 4 of the 12, newest first)
+
+```
+PS> curl.exe -s "$api/tasks?limit=2&page=2"
+{"items":[{"id":"6b2251c174c21e4ee41792c4","course":{"id":"6b2251c174c21e4ee41792ba","code":"OS301","name":"Operating Systems"},"title":"Finish the syscall lab","createdAt":"2026-12-16T08:54:25.044Z","dueDate":"2026-12-09T00:00:00.000Z","status":"done","updatedAt":"2026-12-16T08:54:25.044Z"},{"id":"6b2251c174c21e4ee41792c3","course":{"id":"6b2251c174c21e4ee41792b9","code":"DB201","name":"Database Management"},"title":"Revise transactions for the final","createdAt":"2026-12-16T08:54:25.043Z","dueDate":"2027-01-10T00:00:00.000Z","status":"todo","updatedAt":"2026-12-16T08:54:25.043Z"}],"page":2,"limit":2,"total":12}
+```
+
+In every answer `course` is the object `{ id, code, name }` (from `populate`), and `total` counts all matching tasks, not only the ones on the page.
+
+### 4. Persistence
+
+```
+PS> $body = [ordered]@{ title = "Persistence check"; course = $web } | ConvertTo-Json -Compress
+PS> $body | curl.exe -s -i -X POST "$api/tasks" -H "Content-Type: application/json" --data-binary "@-"
+HTTP/1.1 201 Created
+Server: nginx
+Location: /api/tasks/6b2252f936448ed584204be8
+Content-Type: application/json; charset=utf-8
+
+{"id":"6b2252f936448ed584204be8","title":"Persistence check","course":{"id":"6b2251c174c21e4ee41792b8","code":"WEB101","name":"Web Programming"},"status":"todo","dueDate":null,"createdAt":"2026-12-16T08:59:37.776Z","updatedAt":"2026-12-16T08:59:37.776Z"}
+
+PS> docker compose down
+ Container study-tracker-nginx-1 Removed
+ Container study-tracker-api-1 Removed
+ Container study-tracker-mongo-1 Removed
+ Network study-tracker_default Removed
+
+PS> docker compose up -d --wait
+ Container study-tracker-mongo-1 Healthy
+ Container study-tracker-api-1 Healthy
+ Container study-tracker-nginx-1 Healthy
+
+PS> (curl.exe -s "$api/tasks?limit=1" | ConvertFrom-Json).items | Select-Object title, status, createdAt | Format-List
+title     : Persistence check
+status    : todo
+createdAt : 2026-12-16T08:59:37.776Z
+
+PS> docker volume ls --filter name=study-tracker
+DRIVER    VOLUME NAME
+local     study-tracker_mongo-data
+```
+
+The containers and the network were removed and created again, but the task is still there with the same `createdAt`, because MongoDB's data lives in the named volume `study-tracker_mongo-data`, which `docker compose down` does not touch. **`docker compose down -v` would also have removed that volume, so the database (all courses and tasks, and the root user) would have been deleted, and the next `up` would start with an empty MongoDB.**
+
+### 5. Refreshing the browser on `/courses/<id>` in the Compose stack
+
+I opened `http://localhost:8088`, clicked the course **DB201**, and pressed F5 on `http://localhost:8088/courses/6b2251c174c21e4ee41792b9`. The page loaded again and showed "DB201: Database Management" with its three tasks ("Page 1 of 1 (3 tasks)"). nginx has no file at that path, so `try_files $uri $uri/ /index.html` answered with `index.html`, React Router read `/courses/:id` from the address and the page loaded the course through `/api`. The same with curl:
+
+```
+PS> curl.exe -s -i "$base/courses/abc"
+HTTP/1.1 200 OK
+Server: nginx
+Content-Type: text/html
+
+<!doctype html>
+<html lang="en">
+  <head>
+    ...
+    <title>Study Tracker</title>
+```
+
+In development, Vite does the same for unknown paths, so a refresh on `http://localhost:5173/courses/<id>` works as well.
+
+### 6. A deliberate failure: the API is stopped
+
+```
+PS> docker compose stop api
+ Container study-tracker-api-1 Stopping
+ Container study-tracker-api-1 Stopped
+
+PS> curl.exe -s -i "$api/tasks"
+HTTP/1.1 503 Service Temporarily Unavailable
+Server: nginx
+Content-Type: application/json
+
+{"error":{"status":503,"message":"The API is not available. Please try again later.","details":[]}}
+
+PS> curl.exe -s -o NUL -w "%{http_code} %{content_type}" "$base/courses/$web"
+200 text/html
+
+PS> docker compose start api
+PS> docker compose up -d --wait
+ Container study-tracker-api-1 Healthy
+PS> curl.exe -s "$api/health"
+{"status":"ok","database":"connected"}
+```
+
+**503 Service Unavailable.** nginx itself is still running, so the request reaches it, but the `api` container is stopped: Docker's DNS no longer resolves the name `api` and nothing can answer on port 3000. nginx cannot get a response from the upstream, which it treats as a **502 Bad Gateway**. My `nginx.conf` sends 502/503/504 from the API location to the named location `@api_unavailable`, which answers `503` with a JSON body in the API's own error shape, so even this failure is JSON and the client shows the message instead of trying to parse an HTML page. The client page itself is still served (`200 text/html`), because the static files do not need the API. After `docker compose start api` the next request works again without restarting nginx, because nginx looks the name up again for every request (`resolver 127.0.0.11` with a variable in `proxy_pass`).
+
+### 7. MongoDB requires authentication
+
+```
+PS> docker compose exec -T mongo mongosh study-tracker --quiet --eval "db.tasks.countDocuments()"
+MongoServerError: Command aggregate requires authentication
+
+PS> docker compose exec -T mongo sh -c "mongosh -u `$MONGO_INITDB_ROOT_USERNAME -p `$MONGO_INITDB_ROOT_PASSWORD --authenticationDatabase admin study-tracker --quiet --eval 'db.tasks.countDocuments()'"
+13
+```
+
+Without credentials MongoDB refuses the command. With the root user it answers `13` (the 12 seeded tasks and "Persistence check"). The username and password are read inside the container from the variables that Compose set from the root `.env`, so the password never appears in the command, in the terminal or in this README.
+
+### Images and secrets
+
+```
+PS> docker compose exec -T api ls -a /app
+.  ..  app.js  config.js  middleware  models  node_modules  package-lock.json  package.json  routes  seed.js  server.js  utils
+
+PS> docker compose exec -T nginx ls -a /usr/share/nginx/html
+.  ..  assets  favicon.svg  index.html
+
+PS> docker compose exec -T api id
+uid=1000(node) gid=1000(node) groups=1000(node)
+
+PS> git ls-files | Select-String "env"
+.env.example
+server/.env.example
+
+PS> docker image ls --filter reference=study-tracker-*
+IMAGE                        ID             DISK USAGE   CONTENT SIZE
+study-tracker-api:latest     cee11d735295        275MB         66.3MB
+study-tracker-nginx:latest   ba5fc0140b11        102MB         28.6MB
+```
+
+- No `.env` in either image. The API image contains only the server's source and its production dependencies; the nginx image contains only the build (the default `index.html` and `50x.html` of the nginx image are removed).
+- The API runs as the unprivileged `node` user, not as root.
+- Only the two `.env.example` files are tracked by Git.
+- Without any variable the API image refuses to start, which shows that no `.env` was copied into it:
+
+```
+PS> docker run --rm study-tracker-api
+Missing required environment variable(s): MONGODB_URI.
+```
+
+- Layer caching: both Dockerfiles copy `package.json` and `package-lock.json` before the source. When `docker compose up -d --build` built the client a second time, nothing had changed in its dependencies, so Docker reused the dependency layers instead of running `npm ci` again:
+
+```
+ => CACHED [nginx build 3/6] COPY package.json package-lock.json ./
+ => CACHED [nginx build 4/6] RUN npm ci
+ => CACHED [nginx build 5/6] COPY . .
+ => CACHED [nginx build 6/6] RUN npm run build
+```
+
+- The first standalone run of the API image showed that it connects first and only then listens, and that `docker stop` (SIGTERM) shuts it down cleanly:
+
+```
+PS> docker logs api-test
+Connected to MongoDB at host.docker.internal:27018/study-tracker
+API listening on http://0.0.0.0:3000 (production)
+SIGTERM received, shutting down
+```
