@@ -12,6 +12,8 @@ RUN npm run build
 # Stage 2: serve. Only the built files and the nginx configuration end up in the final image;
 # Node, node_modules and the source code stay behind in the build stage.
 FROM nginx:1.30-alpine
+# Remove the default pages of the nginx image (index.html, 50x.html), so only our build is served.
+RUN rm -rf /usr/share/nginx/html/*
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
