@@ -1,0 +1,16 @@
+# Installed inside the build stage with npm ci.
+node_modules
+npm-debug.log*
+
+# Build output: the image builds its own.
+dist
+
+# Real environment files are never part of an image.
+.env
+.env.*
+
+# Not needed for the build.
+Dockerfile
+.dockerignore
+.git
+*.md
