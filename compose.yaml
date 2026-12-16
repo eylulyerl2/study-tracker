@@ -1,0 +1,60 @@
+# The whole Study Tracker stack: nginx (client + reverse proxy), the API and MongoDB.
+# Start from a clean clone: copy .env.example to .env, fill it in, then
+#   docker compose up -d --build
+# Every value that differs between machines, and every secret, comes from the root .env file.
+name: study-tracker
+
+services:
+  mongo:
+    # The official image, pinned to the major version.
+    image: mongo:8
+    restart: unless-stopped
+    environment:
+      # Creates the root user on the first start; from then on MongoDB requires authentication.
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Set MONGO_ROOT_USERNAME in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in .env}
+    volumes:
+      # A named volume keeps the data when the container is removed (docker compose down).
+      - mongo-data:/data/db
+    # No "ports:" section: the database is only reachable from the other containers.
+    healthcheck:
+      # "ping" answers once mongod accepts connections; until then the API is not started.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  api:
+    build: ./server
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # The service name "mongo" is the host inside the Compose network (never localhost).
+      # authSource=admin: the root user is stored in the admin database.
+      MONGODB_URI: mongodb://${MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD}@mongo:27017/${MONGO_DATABASE:-study-tracker}?authSource=admin
+    depends_on:
+      mongo:
+        # Wait until the health check above passes. The API also retries its connection itself.
+        condition: service_healthy
+    # No "ports:" section: only nginx talks to the API.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  nginx:
+    build: ./client
+    restart: unless-stopped
+    # The only published port: the browser talks to nginx, nginx forwards /api/ to the API.
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  mongo-data:
